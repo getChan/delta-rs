@@ -74,6 +74,9 @@ pub(crate) use data_validation::{DataValidationExec, constraints_to_exprs, valid
 pub(crate) use find_files::*;
 pub(crate) use table_provider::next::RuntimeFileFilter;
 pub(crate) use table_provider::next::normalize_path_as_file_id;
+pub(crate) use table_provider::next::{
+    DeclaredTypeCast, DeltaPhysicalExprAdapterFactory, relax_schema_nested_nullability,
+};
 pub use table_provider::{
     DeltaScanConfig, DeltaScanConfigBuilder, TableProviderBuilder, next::DeltaScanExec,
 };

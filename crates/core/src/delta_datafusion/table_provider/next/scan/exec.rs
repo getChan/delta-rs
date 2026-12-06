@@ -46,8 +46,8 @@ use super::expr_adapter::DeltaPhysicalExprAdapterFactory;
 use super::plan::KernelScanPlan;
 use super::runtime_filter::RuntimeScanFilePruner;
 use crate::delta_datafusion::file_id::file_id_field;
-use crate::kernel::ARROW_HANDLER;
 use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt;
+use crate::kernel::{ARROW_HANDLER, contains_variant};
 
 const DELTA_MATERIALIZED_PUSHDOWN_SENTINEL: &str =
     "__delta_rs_unpushable_delta_materialized_filter";
@@ -410,6 +410,18 @@ impl DeltaScanExec {
         Ok(stats)
     }
 
+    /// Whether `filter` reads a column whose table type holds a Variant. The parquet adapter
+    /// unshreds such columns with an expression the parquet row filter cannot evaluate, so a
+    /// filter pushed into the parquet scan would be skipped rather than applied.
+    fn references_variant_column(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        let schema = self.scan_plan.table_configuration().logical_schema();
+        collect_columns(filter).iter().any(|column| {
+            schema
+                .field(column.name())
+                .is_some_and(|field| contains_variant(std::iter::once(field)))
+        })
+    }
+
     /// The default physical expr adapter rewrites missing nullable columns to null literals.
     /// That rewrite supports schema evolution. Delta materialized columns live above the
     /// Parquet child, including partition values, file id, and row index. Dynamic filters
@@ -670,7 +682,9 @@ impl ExecutionPlan for DeltaScanExec {
                 parent_filters
                     .iter()
                     .map(|filter| {
-                        if self.references_delta_materialized_column(filter) {
+                        if self.references_delta_materialized_column(filter)
+                            || self.references_variant_column(filter)
+                        {
                             // DataFusion has no public API for mixed parent filter support.
                             // Pass an impossible child column to `from_children`; DataFusion
                             // reports this parent filter as unsupported.

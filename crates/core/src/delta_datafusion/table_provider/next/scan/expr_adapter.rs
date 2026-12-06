@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::Result;
-use datafusion_physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory};
+use datafusion_physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
+};
 
 /// A [`PhysicalExprAdapterFactory`] that relaxes nested-field nullability on the
 /// logical (table) schema and reconstructs file-level Variant storage before
@@ -29,6 +31,7 @@ impl PhysicalExprAdapterFactory for DeltaPhysicalExprAdapterFactory {
         super::variant::VariantSchemaAdapter::create(
             Arc::new(relax_schema_nested_nullability(&logical_file_schema)),
             physical_file_schema,
+            |logical, physical| DefaultPhysicalExprAdapterFactory.create(logical, physical),
         )
     }
 }
@@ -37,7 +40,7 @@ impl PhysicalExprAdapterFactory for DeltaPhysicalExprAdapterFactory {
 /// as is: the default adapter already tolerates nullable file columns feeding
 /// non-nullable top-level table columns, and keeping it strict preserves the
 /// "non-nullable column missing from file" error for missing top-level columns.
-pub(super) fn relax_schema_nested_nullability(schema: &Schema) -> Schema {
+pub(crate) fn relax_schema_nested_nullability(schema: &Schema) -> Schema {
     let fields: Vec<FieldRef> = schema
         .fields()
         .iter()

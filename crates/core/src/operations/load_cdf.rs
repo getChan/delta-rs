@@ -13,7 +13,8 @@
 use crate::DeltaTableError;
 use crate::datafile::ReaderProperties;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
+    DataFusionMixins, DeclaredTypeCast, DeltaPhysicalExprAdapterFactory, DeltaSessionExt,
+    extract_partition_only_predicate, relax_schema_nested_nullability,
 };
 use crate::errors::{ColumnMappingOperation, DeltaResult};
 use crate::kernel::transaction::PROTOCOL;
@@ -22,7 +23,7 @@ use crate::kernel::{
 };
 use crate::logstore::{LogStore, LogStoreExt, LogStoreRef, get_actions};
 use crate::{delta_datafusion::cdf::*, kernel::Remove};
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use chrono::{DateTime, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::DFSchema;
@@ -473,17 +474,44 @@ impl CdfLoadBuilder {
         }))
     }
 
-    #[inline]
+    /// A scan of `groups` that yields rows of `declared`, the file schema plus the partition
+    /// columns of `source`.
+    ///
+    /// `source` reads with nested nullability relaxed, which the Delta adapter needs, among other
+    /// things, to unshred Variants. The rows are cast back to `declared` above the scan, which
+    /// fails on NULLs in a non-nullable nested field.
     fn create_data_source(
         &self,
         source: ParquetSource,
         groups: ScalarPartitionMap,
-    ) -> Arc<DataSourceExec> {
-        DataSourceExec::from_data_source(
+        declared: &SchemaRef,
+    ) -> DeltaResult<Arc<dyn ExecutionPlan>> {
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
                 .with_file_groups(groups.into_values().map(FileGroup::from).collect())
+                .with_expr_adapter(Some(Arc::new(DeltaPhysicalExprAdapterFactory)))
                 .build(),
-        )
+        );
+        let read_schema = scan.schema();
+        let columns = declared
+            .fields()
+            .iter()
+            .zip(read_schema.fields())
+            .enumerate()
+            .map(|(index, (field, read))| {
+                let column: Arc<dyn PhysicalExpr> =
+                    Arc::new(expressions::Column::new(field.name(), index));
+                // Struct columns always go through the cast, to get their children's NULLs.
+                let expr: Arc<dyn PhysicalExpr> = if read.data_type() == field.data_type()
+                    && !matches!(field.data_type(), DataType::Struct(_))
+                {
+                    column
+                } else {
+                    Arc::new(DeclaredTypeCast::new(column, Arc::clone(field)))
+                };
+                (expr, field.name().clone())
+            });
+        Ok(Arc::new(ProjectionExec::try_new(columns, scan)?))
     }
 
     async fn create_file_groups<F: FileAction>(
@@ -598,13 +626,26 @@ impl CdfLoadBuilder {
             .map(Arc::new)
             .collect();
 
-        let cdc_table_schema = TableSchema::builder(Arc::clone(&cdc_file_schema))
+        let cdc_declared = TableSchema::builder(Arc::clone(&cdc_file_schema))
+            .with_table_partition_cols(cdc_partition_fields.clone())
+            .build()
+            .table_schema()
+            .clone();
+        let add_remove_declared = TableSchema::builder(Arc::clone(&add_remove_file_schema))
+            .with_table_partition_cols(add_remove_partition_fields.clone())
+            .build()
+            .table_schema()
+            .clone();
+        let cdc_read_schema = Arc::new(relax_schema_nested_nullability(&cdc_file_schema));
+        let add_remove_read_schema =
+            Arc::new(relax_schema_nested_nullability(&add_remove_file_schema));
+        let cdc_table_schema = TableSchema::builder(cdc_read_schema)
             .with_table_partition_cols(cdc_partition_fields)
             .build();
-        let add_table_schema = TableSchema::builder(Arc::clone(&add_remove_file_schema))
+        let add_table_schema = TableSchema::builder(Arc::clone(&add_remove_read_schema))
             .with_table_partition_cols(add_remove_partition_fields.clone())
             .build();
-        let remove_table_schema = TableSchema::builder(Arc::clone(&add_remove_file_schema))
+        let remove_table_schema = TableSchema::builder(add_remove_read_schema)
             .with_table_partition_cols(add_remove_partition_fields)
             .build();
         let parquet_options = ReaderProperties::default().to_table_parquet_options(session);
@@ -672,9 +713,11 @@ impl CdfLoadBuilder {
             remove_source = remove_source.with_predicate(Arc::clone(filters));
         }
 
-        let cdc_scan = self.create_data_source(cdc_source, cdc_file_groups);
-        let add_scan = self.create_data_source(add_source, add_file_groups);
-        let remove_scan = self.create_data_source(remove_source, remove_file_groups);
+        let cdc_scan = self.create_data_source(cdc_source, cdc_file_groups, &cdc_declared)?;
+        let add_scan =
+            self.create_data_source(add_source, add_file_groups, &add_remove_declared)?;
+        let remove_scan =
+            self.create_data_source(remove_source, remove_file_groups, &add_remove_declared)?;
         let union_scan = UnionExec::try_new(vec![cdc_scan, add_scan, remove_scan])?;
 
         // We project the union in the order of the input_schema + cdc cols at the end
