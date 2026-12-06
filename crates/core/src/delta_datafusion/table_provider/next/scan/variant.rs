@@ -282,97 +282,242 @@ impl PhysicalExpr for NormalizeVariantExpr {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use arrow::array::{BinaryArray, Int32Array};
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::variant::VariantArrayBuilder;
+    use std::sync::Arc;
+
+    use arrow::array::{
+        Array as _, ArrayRef, AsArray as _, BinaryArray, Int32Array, MapArray, RecordBatch,
+        StringArray, StructArray,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow::compute::cast;
+    use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory as _;
+    use parquet::variant::{
+        ShreddedSchemaBuilder, Variant, VariantArray, VariantArrayBuilder, VariantBuilderExt as _,
+        VariantType, shred_variant,
+    };
+
+    use super::super::expr_adapter::DeltaPhysicalExprAdapterFactory;
+
+    /// The table's type for a Variant: unshredded binary storage.
+    fn variant_type() -> DataType {
+        DataType::Struct(Fields::from(vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+        ]))
+    }
+
+    /// `{"id": <id>}` objects, or a SQL NULL for `None`, shredded on `id` as Int64.
+    fn shredded(ids: &[Option<i64>]) -> VariantArray {
+        let mut builder = VariantArrayBuilder::new(ids.len());
+        for id in ids {
+            match id {
+                Some(id) => builder.new_object().with_field("id", *id).finish(),
+                None => builder.append_null(),
+            }
+        }
+        let shredding = ShreddedSchemaBuilder::new()
+            .with_path("id", &DataType::Int64)
+            .unwrap()
+            .build();
+        shred_variant(&builder.build(), &shredding).unwrap()
+    }
+
+    /// A file field holding `variants`, annotated as Variant the way the Parquet reader does it.
+    fn file_field(name: &str, variants: &VariantArray) -> Field {
+        Field::new(name, variants.inner().data_type().clone(), true)
+            .with_extension_type(VariantType)
+    }
+
+    fn ids(array: &ArrayRef) -> Vec<Option<i64>> {
+        let variants = VariantArray::try_new(array.as_ref()).unwrap();
+        (0..variants.len())
+            .map(|row| {
+                variants.is_valid(row).then(|| {
+                    match variants.value(row).as_object().unwrap().get("id").unwrap() {
+                        Variant::Int64(id) => id,
+                        other => panic!("expected an Int64 id, got {other:?}"),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Reads column `index` of `logical` from `batch` through the scan's adapter.
+    fn read(logical: SchemaRef, batch: &RecordBatch, index: usize) -> ArrayRef {
+        let column = Arc::new(Column::new(logical.field(index).name(), index));
+        DeltaPhysicalExprAdapterFactory
+            .create(logical, batch.schema())
+            .unwrap()
+            .rewrite(column)
+            .unwrap()
+            .evaluate(batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap()
+    }
 
     #[test]
-    fn ordinary_struct_with_variant_field_names_is_not_decoded() -> Result<()> {
-        let fields = vec![
-            Arc::new(Field::new("metadata", DataType::Binary, false)),
-            Arc::new(Field::new("value", DataType::Binary, false)),
-            Arc::new(Field::new("typed_value", DataType::Int32, true)),
-        ];
+    fn shredded_variant_reads_as_unshredded() {
+        let variants = shredded(&[Some(1), None, Some(2)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![file_field("body", &variants)])),
+            vec![ArrayRef::from(variants)],
+        )
+        .unwrap();
+        let logical = Arc::new(Schema::new(vec![Field::new("body", variant_type(), true)]));
+
+        assert_eq!(ids(&read(logical, &batch, 0)), [Some(1), None, Some(2)]);
+    }
+
+    #[test]
+    fn unannotated_struct_with_variant_field_names_is_not_decoded() {
+        let fields = Fields::from(vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+            Field::new("typed_value", DataType::Int32, true),
+        ]);
         let array = StructArray::try_new(
-            fields.clone().into(),
+            fields.clone(),
             vec![
                 Arc::new(BinaryArray::from_vec(vec![b"not variant metadata"])),
                 Arc::new(BinaryArray::from_vec(vec![b"keep"])),
                 Arc::new(Int32Array::from(vec![1])),
             ],
             None,
-        )?;
-        let physical = Arc::new(Schema::new(vec![Field::new(
-            "body",
-            array.data_type().clone(),
-            true,
-        )]));
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "body",
+                DataType::Struct(fields.clone()),
+                true,
+            )])),
+            vec![Arc::new(array)],
+        )
+        .unwrap();
         let logical = Arc::new(Schema::new(vec![Field::new(
             "body",
-            DataType::Struct(fields[..2].to_vec().into()),
+            DataType::Struct(fields.iter().take(2).cloned().collect()),
             true,
         )]));
-        let batch = RecordBatch::try_new(physical.clone(), vec![Arc::new(array)])?;
-        let expr = VariantSchemaAdapter::create(logical, physical)?
-            .rewrite(Arc::new(Column::new("body", 0)))?;
-        let result = expr.evaluate(&batch)?.into_array(1)?;
+
+        let body = read(logical, &batch, 0);
+
         assert_eq!(
-            result.as_struct().column(1).as_binary::<i32>().value(0),
+            body.as_struct().column(1).as_binary::<i32>().value(0),
             b"keep"
         );
-        Ok(())
     }
 
     #[test]
-    fn null_parent_hides_undefined_variant_payload() -> Result<()> {
-        let batch = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
-            "../test/tests/data/variant-shredded/part-00000.parquet",
-        )?)?
-        .build()?
-        .next()
-        .unwrap()?;
-        let body = batch.column_by_name("body").unwrap().as_struct();
-        let mut children = body.columns().to_vec();
-        let index = body
-            .fields()
-            .iter()
-            .position(|field| field.name() == "metadata")
-            .unwrap();
-        children[index] = cast(
-            &BinaryArray::from_vec(vec![b"" as &[u8]]),
-            body.column(index).data_type(),
-        )?;
-        let invalid = StructArray::try_new(body.fields().clone(), children, None)?;
-        let source_child = batch
-            .schema()
-            .field_with_name("body")?
-            .clone()
-            .with_name("v");
-        let source = Field::new(
-            "parent",
-            DataType::Struct(vec![Arc::new(source_child)].into()),
+    fn shredded_map_value_reads_with_other_entry_names() {
+        let variants = shredded(&[Some(1), Some(2)]);
+        let file_entries = Fields::from(vec![
+            Field::new("keys", DataType::Utf8, false),
+            file_field("values", &variants),
+        ]);
+        let entries = StructArray::try_new(
+            file_entries.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                ArrayRef::from(variants),
+            ],
+            None,
+        )
+        .unwrap();
+        let entries_field = Arc::new(Field::new("entries", DataType::Struct(file_entries), false));
+        let map = MapArray::try_new(
+            Arc::clone(&entries_field),
+            OffsetBuffer::from_lengths([2]),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "tags",
+                map.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(map)],
+        )
+        .unwrap();
+        let logical_entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", variant_type(), true),
+        ]);
+        let logical = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::Map(
+                Arc::new(Field::new(
+                    "key_value",
+                    DataType::Struct(logical_entries),
+                    false,
+                )),
+                false,
+            ),
             true,
-        );
-        let binary = VariantArrayBuilder::new(0).build();
-        let target_child = Field::new("v", binary.data_type().clone(), true);
-        let target = Field::new(
-            "parent",
-            DataType::Struct(vec![Arc::new(target_child)].into()),
-            true,
-        );
-        let input: ArrayRef = Arc::new(StructArray::try_new(
-            match source.data_type() {
-                DataType::Struct(fields) => fields.clone(),
-                _ => unreachable!(),
-            },
-            vec![Arc::new(invalid)],
+        )]));
+
+        let tags = read(logical, &batch, 0);
+
+        assert_eq!(ids(tags.as_map().entries().column(1)), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn null_parent_masks_undefined_variant_payload() {
+        let variants = shredded(&[Some(1)]);
+        // Bytes that do not decode as Variant metadata, beneath a null parent.
+        let garbage = StructArray::try_new(
+            variants.inner().fields().clone(),
+            variants
+                .inner()
+                .columns()
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, column)| match variants.inner().fields()[index].name().as_str() {
+                        "metadata" => cast(
+                            &BinaryArray::from_vec(vec![b"" as &[u8]]),
+                            column.data_type(),
+                        )
+                        .unwrap(),
+                        _ => Arc::clone(column),
+                    },
+                )
+                .collect(),
+            None,
+        )
+        .unwrap();
+        let child = file_field("v", &variants);
+        let parent_fields = Fields::from(vec![child]);
+        let parent = StructArray::try_new(
+            parent_fields.clone(),
+            vec![Arc::new(garbage)],
             Some(NullBuffer::from(vec![false])),
-        )?);
-        let target = normalize_field(&source, &target)?;
-        let result = normalize_array(&input, &source, &target)?;
-        assert_eq!(result.null_count(), 1);
-        assert_eq!(result.as_struct().column(0).null_count(), 1);
-        Ok(())
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "parent",
+                DataType::Struct(parent_fields),
+                true,
+            )])),
+            vec![Arc::new(parent)],
+        )
+        .unwrap();
+        let logical = Arc::new(Schema::new(vec![Field::new(
+            "parent",
+            DataType::Struct(vec![Field::new("v", variant_type(), true)].into()),
+            true,
+        )]));
+
+        let parent = read(logical, &batch, 0);
+
+        assert_eq!(parent.null_count(), 1);
+        assert_eq!(parent.as_struct().column(0).null_count(), 1);
     }
 }

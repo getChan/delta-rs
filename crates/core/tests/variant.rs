@@ -472,23 +472,16 @@ async fn test_read_nested_shredded_variants() -> Result<()> {
 
 #[tokio::test]
 async fn test_shredded_variant_with_column_mapping_partition_and_deletion_vector() -> Result<()> {
-    use arrow::compute::concat;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use serde_json::{Value, json};
 
-    let input = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(
-        "../test/tests/data/variant-shredded/part-00000.parquet",
-    )?)?
-    .build()?
-    .next()
-    .unwrap()?;
-    let body = input.column_by_name("body").unwrap();
-    let bodies = concat(&[body.as_ref(), body.as_ref()])?;
-    let mut body_field = input
-        .schema()
-        .field_with_name("body")?
-        .clone()
-        .with_name("col-body");
+    let mut bodies = VariantArrayBuilder::new(2);
+    bodies.new_object().with_field("id", 1_i64).finish();
+    bodies.new_object().with_field("id", 2_i64).finish();
+    let shredding = parquet::variant::ShreddedSchemaBuilder::new()
+        .with_path("id", &ArrowDataType::Int64)?
+        .build();
+    let bodies = parquet::variant::shred_variant(&bodies.build(), &shredding)?;
+    let mut body_field = bodies.field("col-body").with_nullable(true);
     body_field
         .metadata_mut()
         .insert("PARQUET:field_id".into(), "1".into());
@@ -497,7 +490,10 @@ async fn test_shredded_variant_with_column_mapping_partition_and_deletion_vector
     );
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![body_field, row_field])),
-        vec![bodies, Arc::new(Int64Array::from(vec![1, 2]))],
+        vec![
+            ArrayRef::from(bodies),
+            Arc::new(Int64Array::from(vec![1, 2])),
+        ],
     )?;
     let fields = json!([
         {"name":"body","type":"variant","nullable":true,"metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"col-body"}},
@@ -555,9 +551,170 @@ async fn test_shredded_variant_with_column_mapping_partition_and_deletion_vector
             .value(0)
             .get_object_field("id")
             .and_then(variant_as_i64),
-        Some(1)
+        Some(2)
     );
     let partition = arrow::compute::cast(row.column(2), &ArrowDataType::Utf8)?;
     assert_eq!(partition.as_string::<i32>().value(0), "a");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cdf_reads_shredded_variant_values() -> Result<()> {
+    let fixture = std::path::Path::new("../test/tests/data/variant-shredded");
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("_delta_log"))?;
+    std::fs::copy(
+        fixture.join("part-00000.parquet"),
+        dir.path().join("part-00000.parquet"),
+    )?;
+    let log = std::fs::read_to_string(fixture.join("_delta_log/00000000000000000000.json"))?
+        .replace(
+            r#""configuration":{"delta.enableVariantShredding":"true"}"#,
+            r#""configuration":{"delta.enableVariantShredding":"true","delta.enableChangeDataFeed":"true"}"#,
+        );
+    std::fs::write(dir.path().join("_delta_log/00000000000000000000.json"), log)?;
+    let table = deltalake_core::open_table(Url::from_directory_path(dir.path()).unwrap()).await?;
+
+    let ctx = SessionContext::new();
+    let scan = table
+        .scan_cdf()
+        .with_starting_version(0)
+        .build(&ctx.state(), None)
+        .await?;
+    let batches = datafusion::physical_plan::collect(scan, ctx.task_ctx()).await?;
+
+    let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    let variants = VariantArray::try_new(batch.column_by_name("body").unwrap())?;
+    let value = variants.value(0);
+    assert_eq!(
+        value.get_object_field("id").and_then(variant_as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        value.get_object_field("message").unwrap().as_string(),
+        Some("hello shredded variant")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cdf_keeps_declared_nested_nullability() -> Result<()> {
+    use serde_json::json;
+
+    // Spark writes nested fields as optional, also where the table declares them required.
+    let fields: arrow_schema::Fields =
+        vec![ArrowField::new("a", ArrowDataType::Int64, true)].into();
+    let nested = StructArray::try_new(
+        fields.clone(),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        None,
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            ArrowDataType::Struct(fields),
+            true,
+        )])),
+        vec![Arc::new(nested)],
+    )?;
+    let dir = write_variant_table_fixture(
+        &batch,
+        json!([{"name":"s","type":{"type":"struct","fields":[
+            {"name":"a","type":"long","nullable":false,"metadata":{}}
+        ]},"nullable":true,"metadata":{}}]),
+    )?;
+    let log_path = dir.path().join("_delta_log/00000000000000000000.json");
+    let log = std::fs::read_to_string(&log_path)?.replace(
+        r#""delta.enableVariantShredding":"true""#,
+        r#""delta.enableVariantShredding":"true","delta.enableChangeDataFeed":"true""#,
+    );
+    std::fs::write(&log_path, log)?;
+    let table = deltalake_core::open_table(Url::from_directory_path(dir.path()).unwrap()).await?;
+
+    let ctx = SessionContext::new();
+    let scan = table
+        .scan_cdf()
+        .with_starting_version(0)
+        .build(&ctx.state(), None)
+        .await?;
+    let batches = datafusion::physical_plan::collect(scan, ctx.task_ctx()).await?;
+
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    let nested = batch.column_by_name("s").unwrap().as_struct();
+    assert!(!nested.fields()[0].is_nullable());
+    assert_eq!(
+        nested
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values(),
+        &[1, 2]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_parquet_filter_next_to_shredded_variant_is_applied() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+    use serde_json::json;
+
+    let mut variants = VariantArrayBuilder::new(2);
+    variants.new_object().with_field("id", 1_i64).finish();
+    variants.new_object().with_field("id", 2_i64).finish();
+    let shredding = parquet::variant::ShreddedSchemaBuilder::new()
+        .with_path("id", &ArrowDataType::Int64)?
+        .build();
+    let variants = parquet::variant::shred_variant(&variants.build(), &shredding)?;
+    let nested_fields: arrow_schema::Fields = vec![
+        Arc::new(variants.field("v").with_nullable(true)),
+        Arc::new(ArrowField::new("x", ArrowDataType::Int32, true)),
+    ]
+    .into();
+    let nested = StructArray::try_new(
+        nested_fields.clone(),
+        vec![
+            ArrayRef::from(variants),
+            Arc::new(Int32Array::from(vec![1, 10])),
+        ],
+        None,
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            ArrowDataType::Struct(nested_fields),
+            true,
+        )])),
+        vec![Arc::new(nested)],
+    )?;
+    let dir = write_variant_table_fixture(
+        &batch,
+        json!([{"name":"nested","type":{"type":"struct","fields":[
+            {"name":"v","type":"variant","nullable":true,"metadata":{}},
+            {"name":"x","type":"integer","nullable":true,"metadata":{}}
+        ]},"nullable":true,"metadata":{}}]),
+    )?;
+    let table = deltalake_core::open_table(Url::from_directory_path(dir.path()).unwrap()).await?;
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new().set_bool("datafusion.execution.parquet.pushdown_filters", true),
+    );
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("demo", table.table_provider().await?)?;
+    let batches = ctx
+        .sql("SELECT nested FROM demo WHERE nested.x > 5")
+        .await?
+        .collect()
+        .await?;
+
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    let nested = batch.column(0).as_struct();
+    let variants = VariantArray::try_new(nested.column_by_name("v").unwrap())?;
+    assert_eq!(
+        variants
+            .value(0)
+            .get_object_field("id")
+            .and_then(variant_as_i64),
+        Some(2)
+    );
     Ok(())
 }
