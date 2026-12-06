@@ -1,4 +1,19 @@
-//! Convert per-file Variant storage to the binary representation expected by Kernel.
+//! Reads shredded Variant columns as the unshredded `{metadata, value}` storage the kernel expects.
+//!
+//! A Parquet file may store a Variant shredded: `{metadata, value, typed_value}`, where values that
+//! fit `typed_value` are removed from `value`. The table schema only knows the unshredded
+//! `{metadata, value}`, and DataFusion's struct cast matches fields by name, so a plain cast would
+//! drop `typed_value` and lose those values.
+//!
+//! [`VariantSchemaAdapter`] gives the inner adapter a file schema in which every shredded Variant
+//! already has the unshredded type, so the inner adapter matches columns and casts as for any other
+//! file. It then wraps each column that holds a shredded Variant in [`UnshredVariant`], below every
+//! cast, which unshreds the rows read from the file into that type.
+//!
+//! Shredded Variants are found by the Parquet `VARIANT` annotation, which the reader exposes as the
+//! [`VariantType`] extension type. A struct without it is never decoded, whatever its field names.
+//! The normalized type is derived from the file field alone. The field keeps its name and metadata,
+//! including its field id, so the inner adapter matches it exactly as it would match the file.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -11,57 +26,61 @@ use arrow::array::{
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::cast;
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
-use datafusion::common::{
-    Result, internal_err,
-    tree_node::{Transformed, TransformedResult, TreeNode},
-};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
+use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_physical_expr_adapter::{
-    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
-};
+use datafusion_physical_expr_adapter::PhysicalExprAdapter;
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
 
-/// File schemas carry the Parquet VARIANT extension marker. Use that marker,
-/// rather than guessing from struct child names, to identify Variant storage.
+/// A [`PhysicalExprAdapter`] that unshreds the shredded Variants of one file, then runs the inner
+/// adapter.
 #[derive(Debug)]
 pub(super) struct VariantSchemaAdapter {
-    adapter: Arc<dyn PhysicalExprAdapter>,
+    inner: Arc<dyn PhysicalExprAdapter>,
+    /// The file fields that hold a shredded Variant, by column index in the file schema, with the
+    /// field each one is read as.
     columns: HashMap<usize, (FieldRef, FieldRef)>,
 }
 
 impl VariantSchemaAdapter {
+    /// Wraps the adapter `inner` builds for `logical` and the file schema with every shredded
+    /// Variant unshredded, or returns the adapter `inner` builds for the file schema itself if the
+    /// file holds no shredded Variant.
     pub(super) fn create(
         logical: SchemaRef,
         physical: SchemaRef,
+        inner: impl FnOnce(SchemaRef, SchemaRef) -> Result<Arc<dyn PhysicalExprAdapter>>,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let mut columns = HashMap::new();
-        let fields = physical
+        let columns: HashMap<_, _> = physical
             .fields()
             .iter()
             .enumerate()
-            .map(|(i, field)| {
-                let Ok(target) = logical.field_with_name(field.name()) else {
-                    return Ok(field.clone());
-                };
-                let normalized = Arc::new(normalize_field(field, target)?);
-                if normalized != *field {
-                    columns.insert(i, (field.clone(), normalized.clone()));
-                }
-                Ok(normalized)
+            .filter_map(|(index, field)| {
+                let unshredded = unshredded_field(field)?;
+                Some((index, (Arc::clone(field), Arc::new(unshredded))))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         if columns.is_empty() {
-            return DefaultPhysicalExprAdapterFactory.create(logical, physical);
+            return inner(logical, physical);
         }
-        let normalized = Arc::new(Schema::new_with_metadata(
+        let fields: Fields = physical
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| match columns.get(&index) {
+                Some((_, unshredded)) => Arc::clone(unshredded),
+                None => Arc::clone(field),
+            })
+            .collect();
+        let unshredded = Arc::new(Schema::new_with_metadata(
             fields,
             physical.metadata().clone(),
         ));
         Ok(Arc::new(Self {
-            adapter: DefaultPhysicalExprAdapterFactory.create(logical, normalized)?,
+            inner: inner(logical, unshredded)?,
             columns,
         }))
     }
@@ -69,87 +88,124 @@ impl VariantSchemaAdapter {
 
 impl PhysicalExprAdapter for VariantSchemaAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
-        // First adapt indices and ordinary schema evolution against the normalized
-        // schema. Then place normalization at the physical column boundary, before
-        // any struct cast can project away typed_value.
-        self.adapter
+        // The inner adapter resolves columns against the unshredded file schema, so every column
+        // it leaves refers to the file by index. Unshredding goes directly on those columns, below
+        // the casts the inner adapter adds.
+        self.inner
             .rewrite(expr)?
             .transform(|expr| {
-                if let Some(column) = expr.downcast_ref::<Column>()
-                    && let Some((source, target)) = self.columns.get(&column.index())
-                {
-                    return Ok(Transformed::yes(Arc::new(NormalizeVariantExpr {
-                        input: expr,
-                        source: source.clone(),
-                        target: target.clone(),
-                    })
-                        as Arc<dyn PhysicalExpr>));
-                }
-                Ok(Transformed::no(expr))
+                let Some((file, unshredded)) = expr
+                    .downcast_ref::<Column>()
+                    .and_then(|column| self.columns.get(&column.index()))
+                else {
+                    return Ok(Transformed::no(expr));
+                };
+                Ok(Transformed::yes(Arc::new(UnshredVariant::new(
+                    expr,
+                    Arc::clone(file),
+                    Arc::clone(unshredded),
+                )) as _))
             })
             .data()
     }
 }
 
-fn normalize_field(source: &Field, target: &Field) -> Result<Field> {
-    if source.has_valid_extension_type::<VariantType>() {
-        // Kernel's Variant storage type is canonical metadata/value. Never use
-        // the table's two-field schema to read a shredded file directly.
-        return Ok(source
-            .clone()
-            .with_data_type(target.data_type().clone())
-            .with_metadata(target.metadata().clone()));
-    }
-    let data_type = match (source.data_type(), target.data_type()) {
-        (DataType::Struct(fields), DataType::Struct(targets)) => DataType::Struct(
-            fields
-                .iter()
-                .map(
-                    |field| match targets.iter().find(|target| target.name() == field.name()) {
-                        Some(target) => normalize_field(field, target).map(Arc::new),
-                        None => Ok(field.clone()),
-                    },
-                )
-                .collect::<Result<_>>()?,
-        ),
-        (DataType::List(field), DataType::List(target)) => {
-            DataType::List(Arc::new(normalize_field(field, target)?))
+/// `field` with every shredded Variant in it given the unshredded type, or `None` if it holds no
+/// shredded Variant.
+fn unshredded_field(field: &Field) -> Option<Field> {
+    let data_type = if field.has_valid_extension_type::<VariantType>() {
+        unshredded_variant_type(field.data_type())?
+    } else {
+        match field.data_type() {
+            DataType::Struct(fields) => DataType::Struct(unshredded_fields(fields)?),
+            DataType::List(element) => DataType::List(Arc::new(unshredded_field(element)?)),
+            DataType::LargeList(element) => {
+                DataType::LargeList(Arc::new(unshredded_field(element)?))
+            }
+            DataType::FixedSizeList(element, size) => {
+                DataType::FixedSizeList(Arc::new(unshredded_field(element)?), *size)
+            }
+            DataType::Map(entries, sorted) => {
+                DataType::Map(Arc::new(unshredded_field(entries)?), *sorted)
+            }
+            _ => return None,
         }
-        (DataType::LargeList(field), DataType::LargeList(target)) => {
-            DataType::LargeList(Arc::new(normalize_field(field, target)?))
-        }
-        (DataType::FixedSizeList(field, n), DataType::FixedSizeList(target, _)) => {
-            DataType::FixedSizeList(Arc::new(normalize_field(field, target)?), *n)
-        }
-        (DataType::Map(field, sorted), DataType::Map(target, _)) => {
-            DataType::Map(Arc::new(normalize_field(field, target)?), *sorted)
-        }
-        _ => source.data_type().clone(),
     };
-    Ok(source.clone().with_data_type(data_type))
+    Some(field.clone().with_data_type(data_type))
 }
 
-fn normalize_array(input: &ArrayRef, source: &Field, target: &Field) -> Result<ArrayRef> {
-    if source == target {
-        return Ok(input.clone());
+/// `fields` with every shredded Variant in them unshredded, or `None` if none is shredded.
+fn unshredded_fields(fields: &Fields) -> Option<Fields> {
+    let unshredded: Vec<_> = fields.iter().map(|field| unshredded_field(field)).collect();
+    if unshredded.iter().all(Option::is_none) {
+        return None;
     }
-    if source.has_valid_extension_type::<VariantType>() {
-        let variants = VariantArray::try_new(input.as_ref())?;
-        let binary: ArrayRef = Arc::new(unshred_variant(&variants)?.into_inner());
-        return Ok(cast(&binary, target.data_type())?);
+    Some(
+        fields
+            .iter()
+            .zip(unshredded)
+            .map(|(field, unshredded)| unshredded.map_or_else(|| Arc::clone(field), Arc::new))
+            .collect(),
+    )
+}
+
+/// The unshredded type of a Variant stored as `data_type`, or `None` if it is not shredded.
+///
+/// `metadata` keeps its file type. `value` keeps its file type too, or is binary if the file
+/// omits it, and is nullable: a shredded file may leave it null where `typed_value` holds the value.
+fn unshredded_variant_type(data_type: &DataType) -> Option<DataType> {
+    let DataType::Struct(fields) = data_type else {
+        return None;
+    };
+    fields.find("typed_value")?;
+    let (_, metadata) = fields.find("metadata")?;
+    let value = fields.find("value").map_or_else(
+        || Field::new("value", DataType::Binary, true),
+        |(_, value)| value.as_ref().clone().with_nullable(true),
+    );
+    Some(DataType::Struct(Fields::from(vec![
+        Arc::clone(metadata),
+        Arc::new(value),
+    ])))
+}
+
+/// `array`, read from the file as `file`, with every shredded Variant in it unshredded to its type
+/// in `unshredded`.
+fn unshred_array(array: &ArrayRef, file: &Field, unshredded: &Field) -> Result<ArrayRef> {
+    if file == unshredded {
+        return Ok(Arc::clone(array));
     }
-    Ok(match (source.data_type(), target.data_type()) {
-        (DataType::Struct(sources), DataType::Struct(targets)) => {
-            let array = input.as_struct();
+    if file.has_valid_extension_type::<VariantType>() {
+        let DataType::Struct(fields) = unshredded.data_type() else {
+            return internal_err!("unshredded Variant must be a struct, got {unshredded}");
+        };
+        let variants = unshred_variant(&VariantArray::try_new(array.as_ref())?)?.into_inner();
+        let columns = fields
+            .iter()
+            .map(|field| {
+                let column = variants.column_by_name(field.name()).ok_or_else(|| {
+                    internal_datafusion_err!("unshredded Variant has no {} field", field.name())
+                })?;
+                Ok(cast(column, field.data_type())?)
+            })
+            .collect::<Result<_>>()?;
+        return Ok(Arc::new(StructArray::try_new(
+            fields.clone(),
+            columns,
+            variants.nulls().cloned(),
+        )?));
+    }
+    Ok(match (file.data_type(), unshredded.data_type()) {
+        (DataType::Struct(files), DataType::Struct(unshredded_children)) => {
+            let array = array.as_struct();
             let columns = array
                 .columns()
                 .iter()
-                .zip(sources)
-                .zip(targets)
-                .map(|((child, source), target)| {
-                    // Values beneath a null parent are undefined. Mask them before
-                    // decoding a nested Variant, rather than inspecting its payload.
-                    let child = if source != target && array.null_count() > 0 {
+                .zip(files.iter().zip(unshredded_children))
+                .map(|(child, (file, unshredded))| {
+                    // Values beneath a null parent are undefined. Mask them before decoding a
+                    // nested Variant, rather than decoding whatever bytes they hold.
+                    let child = if file != unshredded && array.null_count() > 0 {
                         make_array(
                             child
                                 .to_data()
@@ -158,125 +214,130 @@ fn normalize_array(input: &ArrayRef, source: &Field, target: &Field) -> Result<A
                                 .build()?,
                         )
                     } else {
-                        child.clone()
+                        Arc::clone(child)
                     };
-                    normalize_array(&child, source, target)
+                    unshred_array(&child, file, unshredded)
                 })
                 .collect::<Result<_>>()?;
             Arc::new(StructArray::try_new(
-                targets.clone(),
+                unshredded_children.clone(),
                 columns,
                 array.nulls().cloned(),
             )?)
         }
-        (DataType::List(source), DataType::List(target)) => {
-            let array = input.as_list::<i32>();
+        (DataType::List(file), DataType::List(unshredded)) => {
+            let array = array.as_list::<i32>();
             Arc::new(ListArray::try_new(
-                target.clone(),
+                Arc::clone(unshredded),
                 array.offsets().clone(),
-                normalize_array(array.values(), source, target)?,
+                unshred_array(array.values(), file, unshredded)?,
                 array.nulls().cloned(),
             )?)
         }
-        (DataType::LargeList(source), DataType::LargeList(target)) => {
-            let array = input.as_list::<i64>();
+        (DataType::LargeList(file), DataType::LargeList(unshredded)) => {
+            let array = array.as_list::<i64>();
             Arc::new(LargeListArray::try_new(
-                target.clone(),
+                Arc::clone(unshredded),
                 array.offsets().clone(),
-                normalize_array(array.values(), source, target)?,
+                unshred_array(array.values(), file, unshredded)?,
                 array.nulls().cloned(),
             )?)
         }
-        (DataType::FixedSizeList(source, n), DataType::FixedSizeList(target, _)) => {
-            let array = input.as_fixed_size_list();
+        (DataType::FixedSizeList(file, size), DataType::FixedSizeList(unshredded, _)) => {
+            let array = array.as_fixed_size_list();
             Arc::new(FixedSizeListArray::try_new(
-                target.clone(),
-                *n,
-                normalize_array(array.values(), source, target)?,
+                Arc::clone(unshredded),
+                *size,
+                unshred_array(array.values(), file, unshredded)?,
                 array.nulls().cloned(),
             )?)
         }
-        (DataType::Map(source, _), DataType::Map(target, sorted)) => {
-            let array = input.as_map();
+        (DataType::Map(file, _), DataType::Map(unshredded, sorted)) => {
+            let array = array.as_map();
             let entries: ArrayRef = Arc::new(array.entries().clone());
-            let entries = normalize_array(&entries, source, target)?;
+            let entries = unshred_array(&entries, file, unshredded)?;
             Arc::new(MapArray::try_new(
-                target.clone(),
+                Arc::clone(unshredded),
                 array.offsets().clone(),
                 entries.as_struct().clone(),
                 array.nulls().cloned(),
                 *sorted,
             )?)
         }
-        _ => {
-            return internal_err!(
-                "unexpected Variant normalization from {} to {}",
-                source.data_type(),
-                target.data_type()
-            );
+        (file, unshredded) => {
+            return internal_err!("cannot unshred Variants in {file} as {unshredded}");
         }
     })
 }
 
+/// Unshreds the Variants in `input`, read from the file as `file`, into the type of `field`.
 #[derive(Debug, Eq)]
-struct NormalizeVariantExpr {
+struct UnshredVariant {
     input: Arc<dyn PhysicalExpr>,
-    source: FieldRef,
-    target: FieldRef,
+    file: FieldRef,
+    field: FieldRef,
 }
 
-impl PartialEq for NormalizeVariantExpr {
+impl UnshredVariant {
+    fn new(input: Arc<dyn PhysicalExpr>, file: FieldRef, field: FieldRef) -> Self {
+        Self { input, file, field }
+    }
+}
+
+impl PartialEq for UnshredVariant {
     fn eq(&self, other: &Self) -> bool {
-        self.input.as_ref() == other.input.as_ref()
-            && self.source == other.source
-            && self.target == other.target
+        self.input.eq(&other.input) && self.file.eq(&other.file) && self.field.eq(&other.field)
     }
 }
-impl Hash for NormalizeVariantExpr {
+
+impl Hash for UnshredVariant {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.input.as_ref().hash(state);
-        self.source.hash(state);
-        self.target.hash(state);
+        self.input.hash(state);
+        self.file.hash(state);
+        self.field.hash(state);
     }
 }
-impl fmt::Display for NormalizeVariantExpr {
+
+impl fmt::Display for UnshredVariant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unshred_variant({})", self.input)
+        write!(f, "UNSHRED_VARIANT({})", self.input)
     }
 }
-impl PhysicalExpr for NormalizeVariantExpr {
-    fn data_type(&self, _schema: &Schema) -> Result<DataType> {
-        Ok(self.target.data_type().clone())
+
+impl PhysicalExpr for UnshredVariant {
+    fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
+        Ok(Arc::clone(&self.field))
     }
-    fn nullable(&self, _schema: &Schema) -> Result<bool> {
-        Ok(self.target.is_nullable())
-    }
+
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let input = self.input.evaluate(batch)?.into_array(batch.num_rows())?;
-        Ok(ColumnarValue::Array(normalize_array(
-            &input,
-            &self.source,
-            &self.target,
+        let array = self.input.evaluate(batch)?.into_array(batch.num_rows())?;
+        Ok(ColumnarValue::Array(unshred_array(
+            &array,
+            &self.file,
+            &self.field,
         )?))
     }
+
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
         vec![&self.input]
     }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let [input]: [Arc<dyn PhysicalExpr>; 1] = children.try_into().map_err(|_| {
-            datafusion::common::internal_datafusion_err!("Variant normalization expects one child")
+        let [input] = <[_; 1]>::try_from(children).map_err(|children| {
+            internal_datafusion_err!("UnshredVariant expects one child, got {}", children.len())
         })?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new(Self::new(
             input,
-            source: self.source.clone(),
-            target: self.target.clone(),
-        }))
+            Arc::clone(&self.file),
+            Arc::clone(&self.field),
+        )))
     }
+
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self}")
+        self.input.fmt_sql(f)
     }
 }
 
