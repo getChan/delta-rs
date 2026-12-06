@@ -46,6 +46,9 @@ pub use self::scan::DeltaScanExec;
 pub(crate) use self::scan::KernelScanPlan;
 use self::scan::ProjectedScanContract;
 pub(crate) use self::scan::RuntimeFileFilter;
+pub(crate) use self::scan::{
+    DeclaredTypeCast, DeltaPhysicalExprAdapterFactory, relax_schema_nested_nullability,
+};
 use super::data_sink::DeltaDataSink;
 use crate::DeltaTableError;
 use crate::delta_datafusion::DeltaScanConfig;
